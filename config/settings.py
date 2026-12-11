@@ -49,7 +49,7 @@ INSTALLED_APPS = [
     "rest_framework_simplejwt.token_blacklist",  # 👈 Enables refresh token blacklisting
     "phonenumber_field",
     "django_filters",
-    
+    "corsheaders",
     # Local apps
     "marketplace",
 ]
@@ -59,6 +59,7 @@ PHONENUMBER_DB_FORMAT = "E164"
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    "corsheaders.middleware.CorsMiddleware"
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -214,6 +215,16 @@ SIMPLE_JWT = {
     "USER_ID_FIELD": "id",
     "USER_ID_CLAIM": "user_id",
 }
+
+CORS_ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get("CORS_ALLOWED_ORIGINS", "").split(",")
+    if origin.strip()
+]
+
+# Required if your frontend sends Authorization headers (JWT) or cookies across origins
+CORS_ALLOW_CREDENTIALS = True
+
 
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
