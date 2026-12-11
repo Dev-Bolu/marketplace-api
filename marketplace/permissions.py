@@ -53,3 +53,13 @@ class IsVendorOrderOwner(permissions.BasePermission):
 
     def has_object_permission(self, request, view, obj):
         return obj.seller.user == request.user
+    
+class IsCategoryOwner(permissions.BasePermission):
+    """
+    Object-level permission: Allows modification only if the category 
+    belongs to a store owned by the requesting seller.
+    """
+    message = "You do not have permission to modify this category."
+
+    def has_object_permission(self, request, view, obj):
+        return obj.store.seller.user == request.user

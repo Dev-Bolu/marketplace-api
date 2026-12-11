@@ -10,6 +10,9 @@ django-filter = "*"
 djangorestframework-simplejwt = "*"
 django-phonenumber-field = {extras = ["phonenumbers"], version = "*"}
 psycopg = {extras = ["binary"], version = "*"}
+pillow = "*"
+pytest-django = "*"
+python-dotenv = "*"
 
 [dev-packages]
 pytest = "*"

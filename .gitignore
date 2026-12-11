@@ -1,7 +1,76 @@
-*.pyc
-__pycache__/
-*.sqlite3
+# ==========================================
+# SECRETS & ENVIRONMENT VARIABLES
+# ==========================================
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ==========================================
+# PYTHON & BYTECODE
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# ==========================================
+# VIRTUAL ENVIRONMENTS
+# ==========================================
 .venv/
-Pipfile.lock
+venv/
+ENV/
+env/
+.virtualenv/
+
+# ==========================================
+# DJANGO & LOCAL DATABASES / MEDIA
+# ==========================================
+*.log
+local_settings.py
+db.sqlite3
+db.sqlite3-journal
+*.sql
+*.dump
+*.bak
+media/
+staticfiles/
+
+# ==========================================
+# TESTING & COVERAGE (PYTEST)
+# ==========================================
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+coverage.xml
+*.cover
+
+# ==========================================
+# IDEs & OS FILES
+# ==========================================
+.vscode/
+.idea/
+*.swp
+*.swo
 .DS_Store
+Thumbs.db

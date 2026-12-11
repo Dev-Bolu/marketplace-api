@@ -21,6 +21,14 @@ from .models import (
     SellerProfile,
     Store,
 )
+from .permissions import (
+    IsBuyerOrderOwner,
+    IsProductOwner,
+    IsSeller,
+    IsStoreOwner,
+    IsVendorOrderOwner,
+    IsCategoryOwner,
+)
 from .serializers import (
     AdminOrderSerializer,
     BuyerOrderSerializer,
@@ -34,16 +42,58 @@ from .serializers import (
     SellerProfileSerializer,
     StoreSerializer,
     UserRegistrationSerializer,
+    PublicSellerProfileSerializer,
+    
 )
+from django.db import IntegrityError
+from rest_framework import serializers
+from django.db.models import Count, Q, Prefetch
+from django.db.models import ProtectedError
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+from .pagination import OrderPagination, StandardPagination
+
+class ThrottledTokenObtainPairView(TokenObtainPairView):
+    """
+    POST /api/token/
+    Rate-limited login view: blocks brute-force credential stuffing (5 attempts/min).
+    """
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
 
 
+class ThrottledTokenRefreshView(TokenRefreshView):
+    """
+    POST /api/token/refresh/
+    Rate-limited token refresh view.
+    """
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
+
+
+class AdminOrderListView(ListAPIView):
+    """
+    GET /api/admin/orders/
+    Superadmin view of all platform transactions executed in 1 single SQL query.
+    """
+    permission_classes = [IsAuthenticated, IsAdminUser]
+    serializer_class = AdminOrderSerializer
+    pagination_class = OrderPagination  # 👈 Explicit pagination
+
+    def get_queryset(self):
+        return (
+            Order.objects
+            .select_related("user")
+            .annotate(vendor_count=Count("seller_orders", distinct=True))  # 👈 SQL aggregates count
+            .order_by("-created_at")
+        )
 class WelcomeView(APIView):
     def get(self, request):
         return Response({"message": "Welcome to the Marketplace API"})
-
-
 class UserRegistrationView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "register"  # 3 registrations per minute per IP
 
     def post(self, request):
         serializer = UserRegistrationSerializer(data=request.data)
@@ -53,215 +103,478 @@ class UserRegistrationView(APIView):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+# ==========================================
+# CATEGORIES
+# ==========================================
+
+
+
+DUPLICATE_NAME_ERROR = {
+    "name": ["A category with this name already exists in this store."]
+}
+
+
+def save_or_400(serializer):
+    """Save, converting a DB-level duplicate (race condition) into a 400."""
+    try:
+        with transaction.atomic():
+            return serializer.save()
+    except IntegrityError:
+        raise serializers.ValidationError(DUPLICATE_NAME_ERROR)
+
+
 class CategoryListView(APIView):
+    """
+    GET  /api/categories/ -> Public: categories of active stores (filter with ?store=<id>)
+    POST /api/categories/ -> Sellers only: create a category inside their own store
+    """
+
+    def get_permissions(self):
+        if self.request.method == "GET":
+            return [AllowAny()]
+        return [IsAuthenticated(), IsSeller()]
+
     def get(self, request):
-        categories = Category.objects.all()
-        serializer = CategorySerializer(categories, many=True)
-        return Response(serializer.data)
+        queryset = (
+            Category.objects.select_related("store")
+            .filter(store__is_active=True)
+            .order_by("name")
+        )
+
+        store_id = request.query_params.get("store")
+        if store_id:
+            if not store_id.isdigit():
+                return Response(
+                    {"detail": "Invalid store ID."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            queryset = queryset.filter(store_id=int(store_id))
+
+        return Response(CategorySerializer(queryset, many=True).data)
 
     def post(self, request):
-        serializer = CategorySerializer(data=request.data)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        serializer = CategorySerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        save_or_400(serializer)
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
 class CategoryDetailView(APIView):
+    """
+    GET    /api/categories/<pk>/ -> Public: view category (active stores only, unless owner)
+    PATCH  /api/categories/<pk>/ -> Store owner only: partial update
+    PUT    /api/categories/<pk>/ -> Store owner only: full update
+    DELETE /api/categories/<pk>/ -> Store owner only: delete
+    """
+
+    def get_permissions(self):
+        if self.request.method == "GET":
+            return [AllowAny()]
+        return [IsAuthenticated(), IsSeller(), IsCategoryOwner()]
+
+    def get_object(self, request, pk):
+        category = get_object_or_404(
+            Category.objects.select_related("store__seller__user"), pk=pk
+        )
+        
+        # If public GET request on an inactive store, hide unless owner is viewing
+        if request.method == "GET" and not category.store.is_active:
+            if not request.user.is_authenticated or category.store.seller.user != request.user:
+                return get_object_or_404(Category.objects.none())
+
+        self.check_object_permissions(request, category)
+        return category
+
     def get(self, request, pk):
-        category = get_object_or_404(Category, pk=pk)
-        serializer = CategorySerializer(category)
+        category = self.get_object(request, pk)
+        return Response(CategorySerializer(category).data)
+
+    def _update(self, request, pk, partial):
+        category = self.get_object(request, pk)
+        serializer = CategorySerializer(
+            category,
+            data=request.data,
+            partial=partial,
+            context={"request": request},
+        )
+        serializer.is_valid(raise_exception=True)
+        save_or_400(serializer)
         return Response(serializer.data)
 
     def patch(self, request, pk):
-        category = get_object_or_404(Category, pk=pk)
-        serializer = CategorySerializer(category, data=request.data, partial=True)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        return self._update(request, pk, partial=True)
 
     def put(self, request, pk):
-        category = get_object_or_404(Category, pk=pk)
-        serializer = CategorySerializer(category, data=request.data)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        return self._update(request, pk, partial=False)
 
     def delete(self, request, pk):
-        category = get_object_or_404(Category, pk=pk)
+        category = self.get_object(request, pk)
         category.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class MyCategoriesView(APIView):
-    permission_classes = [IsAuthenticated]
+    """
+    GET /api/categories/me/ -> All categories across stores owned by the logged-in seller
+    """
+
+    permission_classes = [IsAuthenticated, IsSeller]
 
     def get(self, request):
-        categories = Category.objects.filter(
-            products__store__seller__user=request.user
-        ).distinct()
-        serializer = CategorySerializer(categories, many=True)
-        return Response(serializer.data)
+        categories = (
+            Category.objects.filter(store__seller__user=request.user)
+            .select_related("store")
+            .order_by("store__store_name", "name")
+        )
+        return Response(CategorySerializer(categories, many=True).data)
+    
+
 
 
 class SellerProfileListView(APIView):
-    permission_classes = [IsAuthenticated]
+    """
+    GET  /api/seller-profiles/ -> Public seller directory
+    POST /api/seller-profiles/ -> Register as a seller
+    """
 
-    def get(self, request):
-        seller_profiles = SellerProfile.objects.all()
-        serializer = SellerProfileSerializer(seller_profiles, many=True)
-        return Response(serializer.data)
-
-    def post(self, request):
-        serializer = SellerProfileSerializer(data=request.data)
-        if serializer.is_valid():
-            serializer.save(user=request.user)
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-
-class SellerProfileDetailView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def get(self, request, pk):
-        seller_profile = get_object_or_404(SellerProfile, pk=pk)
-        serializer = SellerProfileSerializer(seller_profile)
-        return Response(serializer.data)
-
-
-class MySellerProfileView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def get(self, request):
-        seller_profile = get_object_or_404(SellerProfile, user=request.user)
-        serializer = SellerProfileSerializer(seller_profile)
-        return Response(serializer.data)
-
-    def patch(self, request):
-        seller_profile = get_object_or_404(SellerProfile, user=request.user)
-        serializer = SellerProfileSerializer(
-            seller_profile, data=request.data, partial=True
-        )
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-    def put(self, request):
-        seller_profile = get_object_or_404(SellerProfile, user=request.user)
-        serializer = SellerProfileSerializer(seller_profile, data=request.data)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-    def delete(self, request):
-        seller_profile = get_object_or_404(SellerProfile, user=request.user)
-        seller_profile.delete()
-        return Response(status=status.HTTP_204_NO_CONTENT)
-
-
-class StoreListView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def get(self, request):
-        stores = Store.objects.all()
-        serializer = StoreSerializer(stores, many=True)
-        return Response(serializer.data)
-
-    def post(self, request):
-        serializer = StoreSerializer(data=request.data)
-        if serializer.is_valid():
-            serializer.save(seller=request.user.sellerprofile)
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-
-class StoreDetailView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def get(self, request, pk):
-        store = get_object_or_404(Store, pk=pk)
-        serializer = StoreSerializer(store)
-        return Response(serializer.data)
-
-
-class MyStoresView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def get(self, request):
-        stores = Store.objects.filter(seller=request.user.sellerprofile)
-        serializer = StoreSerializer(stores, many=True)
-        return Response(serializer.data)
-
-
-class MyStoresDetailView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def get(self, request, pk):
-        store = get_object_or_404(Store, pk=pk, seller=request.user.sellerprofile)
-        serializer = StoreSerializer(store)
-        return Response(serializer.data)
-
-    def patch(self, request, pk):
-        store = get_object_or_404(Store, pk=pk, seller=request.user.sellerprofile)
-        serializer = StoreSerializer(store, data=request.data, partial=True)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-    def put(self, request, pk):
-        store = get_object_or_404(Store, pk=pk, seller=request.user.sellerprofile)
-        serializer = StoreSerializer(store, data=request.data)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-    def delete(self, request, pk):
-        store = get_object_or_404(Store, pk=pk, seller=request.user.sellerprofile)
-        store.delete()
-        return Response(status=status.HTTP_204_NO_CONTENT)
-
-
-class ProductPagination(PageNumberPagination):
-    page_size = 10
-    page_size_query_param = "page_size"
-    max_page_size = 100
-
-
-class ProductListView(APIView):
     def get_permissions(self):
         if self.request.method == "GET":
             return [AllowAny()]
         return [IsAuthenticated()]
 
     def get(self, request):
-        products = Product.objects.all().order_by("-created_at")
+        seller_profiles = (
+            SellerProfile.objects
+            .annotate(
+                stores_count=Count(
+                    "stores",
+                    filter=Q(stores__is_active=True),
+                    distinct=True
+                )
+            )
+            .order_by("-created_at")
+        )
+        paginator = StandardPagination()
+        page = paginator.paginate_queryset(seller_profiles, request)
+        serializer = PublicSellerProfileSerializer(
+            page,
+            many=True
+        )
+        return paginator.get_paginated_response(serializer.data)
+
+    def post(self, request):
+        if hasattr(request.user, "sellerprofile"):
+            return Response(
+                {"detail": "You already have an active Seller Profile."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = SellerProfileSerializer(
+            data=request.data,
+            context={"request": request}
+        )
+
+        serializer.is_valid(raise_exception=True)
+        serializer.save(user=request.user)
+
+        return Response(
+            serializer.data,
+            status=status.HTTP_201_CREATED
+        )
+
+
+class SellerProfileDetailView(APIView):
+    """
+    GET /api/seller-profiles/<pk>/ -> Public or private seller details
+    """
+
+    permission_classes = [AllowAny]
+
+    def get(self, request, pk):
+        queryset = (
+            SellerProfile.objects
+            .select_related("user")
+            .annotate(
+                stores_count=Count(
+                    "stores",
+                    filter=Q(stores__is_active=True),
+                    distinct=True
+                )
+            )
+        )
+
+        seller_profile = get_object_or_404(queryset, pk=pk)
+
+        # Owner and admin can see full profile details.
+        if (
+            request.user.is_authenticated
+            and (
+                seller_profile.user_id == request.user.id
+                or request.user.is_staff
+            )
+        ):
+            serializer = SellerProfileSerializer(seller_profile)
+        else:
+            serializer = PublicSellerProfileSerializer(seller_profile)
+
+        return Response(serializer.data)
+
+
+class MySellerProfileView(APIView):
+    """
+    GET/PATCH/PUT/DELETE /api/seller-profiles/me/
+    Private seller profile management.
+    """
+
+    permission_classes = [IsAuthenticated, IsSeller]
+
+    def get_object(self, request):
+        return get_object_or_404(
+            SellerProfile.objects
+            .select_related("user")
+            .annotate(
+                stores_count=Count(
+                    "stores",
+                    filter=Q(stores__is_active=True),
+                    distinct=True
+                )
+            ),
+            user=request.user
+        )
+
+    def get(self, request):
+        profile = self.get_object(request)
+        serializer = SellerProfileSerializer(profile)
+        return Response(serializer.data)
+
+    def patch(self, request):
+        profile = self.get_object(request)
+
+        serializer = SellerProfileSerializer(
+            profile,
+            data=request.data,
+            partial=True,
+            context={"request": request}
+        )
+
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+
+        return Response(serializer.data)
+
+    def put(self, request):
+        profile = self.get_object(request)
+
+        serializer = SellerProfileSerializer(
+            profile,
+            data=request.data,
+            context={"request": request}
+        )
+
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+
+        return Response(serializer.data)
+
+    def delete(self, request):
+        profile = self.get_object(request)
+
+        try:
+            profile.delete()
+
+            return Response(
+                status=status.HTTP_204_NO_CONTENT
+            )
+
+        except ProtectedError:
+            return Response(
+                {
+                    "detail": (
+                        "Cannot delete your seller profile because "
+                        "associated records are protected. "
+                        "Please deactivate your stores instead."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+# ==========================================
+# STORES
+# ==========================================
+
+class StoreListView(APIView):
+    """
+    GET  /api/stores/ -> Public directory: only active stores (with products_count)
+    POST /api/stores/ -> Sellers only: create a new store
+    """
+    def get_permissions(self):
+        if self.request.method == "GET":
+            return [AllowAny()]
+        return [IsAuthenticated(), IsSeller()]
+
+    def get(self, request):
+        # select_related("seller") prevents N+1 queries when loading seller names
+        stores = (
+            Store.objects.filter(is_active=True)
+            .select_related("seller")
+            .annotate(products_count=Count("products", filter=Q(products__is_active=True)))
+            .order_by("store_name")
+        )
+        paginator = StandardPagination()
+        page = paginator.paginate_queryset(stores, request)
+        serializer = StoreSerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+    def post(self, request):
+        serializer = StoreSerializer(data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        serializer.save(seller=request.user.sellerprofile)
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+     
+
+class StoreDetailView(APIView):
+    """Public storefront: anyone can view an active store's details."""
+    permission_classes = [AllowAny]
+
+    def get(self, request, pk):
+        store = get_object_or_404(
+            Store.objects.filter(is_active=True)
+            .select_related("seller")
+            .annotate(products_count=Count("products", filter=Q(products__is_active=True))),
+            pk=pk
+        )
+        serializer = StoreSerializer(store)
+        return Response(serializer.data)
+
+
+class MyStoresView(APIView):
+    """Seller endpoint: lists ALL stores (active & inactive) owned by the seller."""
+    permission_classes = [IsAuthenticated, IsSeller]
+
+    def get(self, request):
+        stores = (
+            Store.objects.filter(seller=request.user.sellerprofile)
+            .select_related("seller")
+            .annotate(products_count=Count("products", filter=Q(products__is_active=True)))
+            .order_by("-created_at")
+        )
+        paginator = StandardPagination()
+        page = paginator.paginate_queryset(stores, request)
+        serializer = StoreSerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+
+class MyStoresDetailView(APIView):
+    """Seller endpoint: allows the store owner to view, update, reopen, or delete their store."""
+    permission_classes = [IsAuthenticated, IsSeller, IsStoreOwner]
+
+    def get_store(self, request, pk):
+        # ✅ FIX: Do NOT filter is_active=True here!
+        # Sellers MUST be able to access inactive stores to reactivate them.
+        store = get_object_or_404(
+            Store.objects.select_related("seller__user")
+            .annotate(products_count=Count("products", filter=Q(products__is_active=True))),
+            pk=pk
+        )
+        self.check_object_permissions(request, store)
+        return store
+
+    def get(self, request, pk):
+        store = self.get_store(request, pk)
+        serializer = StoreSerializer(store)
+        return Response(serializer.data)
+
+    def patch(self, request, pk):
+        store = self.get_store(request, pk)
+        serializer = StoreSerializer(
+            store, data=request.data, partial=True, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    def put(self, request, pk):
+        store = self.get_store(request, pk)
+        serializer = StoreSerializer(
+            store, data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    def delete(self, request, pk):
+        store = self.get_store(request, pk)
+        try:
+            store.delete()
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        except ProtectedError:
+            return Response(
+                {
+                    "detail": (
+                        "Cannot delete this store because its products are linked to past customer orders. "
+                        "To close your store, please update it with 'is_active: false' instead."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+
+
+# ==========================================
+# PRODUCTS
+# ==========================================
+
+class ProductPagination(PageNumberPagination):
+    page_size = 12
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+
+class ProductListView(APIView):
+    """
+    GET  /api/products/ -> Public catalog: active products from active stores
+    POST /api/products/ -> Sellers only: create a product in an owned store
+    """
+
+    def get_permissions(self):
+        if self.request.method == "GET":
+            return [AllowAny()]
+        return [IsAuthenticated(), IsSeller()]
+
+    def get(self, request):
+        # 1. Performance: select_related eliminates N+1 query problem
+        # 2. Security: Only show active products from active stores to the public
+        products = (
+            Product.objects.filter(is_active=True, store__is_active=True)
+            .select_related("store", "category")
+            .order_by("-created_at")
+        )
+
         product_filter = ProductFilter(request.query_params, queryset=products)
         paginator = ProductPagination()
         paginated_products = paginator.paginate_queryset(
             product_filter.qs, request
         )
-        serializer = ProductSerializer(paginated_products, many=True)
+        serializer = ProductSerializer(
+            paginated_products, many=True, context={"request": request}
+        )
         return paginator.get_paginated_response(serializer.data)
 
     def post(self, request):
-        serializer = ProductSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-
-        requested_store = serializer.validated_data["store"]
-        authorized_store = get_object_or_404(
-            Store, pk=requested_store.pk, seller__user=request.user
+        # Always pass context so serializer can enforce store ownership
+        serializer = ProductSerializer(
+            data=request.data, context={"request": request}
         )
-        serializer.save(store=authorized_store)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
 class ProductDetailView(APIView):
+    """Public endpoint: view a single active product from an active store."""
+
     permission_classes = [AllowAny]
 
     def get(self, request, pk):
@@ -269,13 +582,18 @@ class ProductDetailView(APIView):
             Product.objects.select_related("store", "category"),
             pk=pk,
             is_active=True,
+            store__is_active=True,
         )
-        serializer = ProductSerializer(product)
+        serializer = ProductSerializer(product, context={"request": request})
         return Response(serializer.data)
 
 
 class MyProductListView(APIView):
-    permission_classes = [IsAuthenticated]
+    """
+    GET /api/products/me/ -> Authenticated seller views ALL their products (both active & inactive)
+    """
+
+    permission_classes = [IsAuthenticated, IsSeller]
 
     def get(self, request):
         products = (
@@ -285,40 +603,84 @@ class MyProductListView(APIView):
         )
         paginator = ProductPagination()
         paginated_products = paginator.paginate_queryset(products, request)
-        serializer = ProductSerializer(paginated_products, many=True)
+        serializer = ProductSerializer(
+            paginated_products, many=True, context={"request": request}
+        )
         return paginator.get_paginated_response(serializer.data)
 
 
 class MyProductDetailView(APIView):
-    permission_classes = [IsAuthenticated]
+    """
+    GET    /api/products/me/<pk>/ -> Seller views their specific product
+    PATCH  /api/products/me/<pk>/ -> Seller updates their product
+    PUT    /api/products/me/<pk>/ -> Seller replaces their product
+    DELETE /api/products/me/<pk>/ -> Seller deletes/soft-deletes product
+    """
+
+    permission_classes = [IsAuthenticated, IsSeller, IsProductOwner]
 
     def get_product(self, request, pk):
-        return get_object_or_404(
-            Product, pk=pk, store__seller__user=request.user
+        # Pre-join store__seller__user so IsProductOwner runs 0 extra queries
+        product = get_object_or_404(
+            Product.objects.select_related("store__seller__user", "category"),
+            pk=pk,
         )
+        self.check_object_permissions(request, product)
+        return product
 
     def get(self, request, pk):
         product = self.get_product(request, pk)
-        serializer = ProductSerializer(product)
+        serializer = ProductSerializer(product, context={"request": request})
         return Response(serializer.data)
 
-    def patch(self, request, pk):
+    def _update(self, request, pk, partial):
         product = self.get_product(request, pk)
-        if "store_id" in request.data:
+
+        # Defense-in-depth: Reassigning store is forbidden
+        if "store_id" in request.data or "store" in request.data:
             return Response(
-                {"store_id": "A product cannot be moved to another store."},
+                {"detail": "A product cannot be moved to another store."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        serializer = ProductSerializer(product, data=request.data, partial=True)
+
+        serializer = ProductSerializer(
+            product,
+            data=request.data,
+            partial=partial,
+            context={"request": request},
+        )
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response(serializer.data, status=status.HTTP_200_OK)
 
+    def patch(self, request, pk):
+        return self._update(request, pk, partial=True)
+
+    def put(self, request, pk):
+        return self._update(request, pk, partial=False)
+
     def delete(self, request, pk):
         product = self.get_product(request, pk)
-        product.delete()
-        return Response(status=status.HTTP_204_NO_CONTENT)
+        try:
+            product.delete()
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        except ProtectedError:
+            # Prevent 500 crash if item is referenced in historical OrderItems
+            return Response(
+                {
+                    "detail": (
+                        "Cannot delete this product because it has historical customer orders. "
+                        "Please deactivate it by setting 'is_active = False' instead."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
+
+
+# ==========================================
+# CART & CART ITEMS
+# ==========================================
 
 class CartView(APIView):
     permission_classes = [IsAuthenticated]
@@ -333,7 +695,6 @@ class CartItemView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        # Pass context={"request": request} so self-purchase validation executes
         input_serializer = CartItemSerializer(
             data=request.data, context={"request": request}
         )
@@ -371,16 +732,12 @@ class CartItemDetailView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, pk):
-        cart_item = get_object_or_404(
-            CartItem, pk=pk, cart__user=request.user
-        )
+        cart_item = get_object_or_404(CartItem, pk=pk, cart__user=request.user)
         serializer = CartItemSerializer(cart_item)
         return Response(serializer.data)
 
     def patch(self, request, pk):
-        cart_item = get_object_or_404(
-            CartItem, pk=pk, cart__user=request.user
-        )
+        cart_item = get_object_or_404(CartItem, pk=pk, cart__user=request.user)
 
         allowed_keys = {"quantity"}
         incoming_keys = set(request.data.keys())
@@ -410,19 +767,20 @@ class CartItemDetailView(APIView):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     def delete(self, request, pk):
-        cart_item = get_object_or_404(
-            CartItem, pk=pk, cart__user=request.user
-        )
+        cart_item = get_object_or_404(CartItem, pk=pk, cart__user=request.user)
         cart_item.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
+
+# ==========================================
+# ORDERS & CHECKOUT
+# ==========================================
 
 class CheckoutView(APIView):
     """
     POST /api/orders/checkout/
     Delegates atomic execution, deadlock prevention, and order creation to CheckoutSerializer.
     """
-
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
@@ -435,27 +793,38 @@ class CheckoutView(APIView):
             BuyerOrderSerializer(order).data, status=status.HTTP_201_CREATED
         )
 
-
+def get_optimized_buyer_orders(user):
+    return (
+        Order.objects.filter(user=user)
+        .prefetch_related(
+            Prefetch(
+                "seller_orders",
+                queryset=(
+                    SellerOrder.objects
+                    .select_related("seller", "order")  # 👈 Eliminates N+1 for seller & order
+                    .prefetch_related("items")          # 👈 Eliminates N+1 for line items
+                ),
+            )
+        )
+    )
 class OrderListView(APIView):
-    """GET /api/orders/ -> Returns buyer's order history."""
-
+    """GET /api/orders/ -> Returns buyer's order history with zero N+1 queries."""
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        orders = (
-            Order.objects.filter(user=request.user)
-            .prefetch_related("seller_orders__items")
-            .order_by("-created_at")
-        )
-        serializer = BuyerOrderSerializer(orders, many=True)
-        return Response(serializer.data)
-
+        orders = get_optimized_buyer_orders(request.user).order_by("-created_at")
+        paginator = OrderPagination()
+        page = paginator.paginate_queryset(orders, request)
+        serializer = BuyerOrderSerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
 
 class OrderDetailView(APIView):
-    permission_classes = [IsAuthenticated]
+    """GET /api/orders/<pk>/ -> Buyer views single receipt with zero N+1 queries."""
+    permission_classes = [IsAuthenticated, IsBuyerOrderOwner]
 
     def get(self, request, pk):
-        order = get_object_or_404(Order, pk=pk, user=request.user)
+        order = get_object_or_404(get_optimized_buyer_orders(request.user), pk=pk)
+        self.check_object_permissions(request, order)
         serializer = BuyerOrderSerializer(order)
         return Response(serializer.data)
 
@@ -465,21 +834,58 @@ class OrderDetailView(APIView):
 
         if requested_status != Order.StatusChoices.CANCELLED:
             return Response(
-                {"detail": "Buyers can only cancel orders."},
+                {"detail": "Buyers can only request order cancellation."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         with transaction.atomic():
-            order = get_object_or_404(
-                Order.objects.select_for_update(), pk=pk, user=request.user
-            )
+            # 1. Lock the parent Order row
+            order = get_object_or_404(Order.objects.select_for_update(), pk=pk)
+            self.check_object_permissions(request, order)
 
-            if order.status != Order.StatusChoices.PENDING:
+            # 2. Check parent order status
+            if order.status == Order.StatusChoices.CANCELLED:
                 return Response(
-                    {"detail": "Only pending orders can be cancelled."},
+                    {"detail": "This order is already cancelled."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
+            if order.status in [Order.StatusChoices.SHIPPED, Order.StatusChoices.DELIVERED]:
+                return Response(
+                    {"detail": f"Cannot cancel an order that has already been {order.get_status_display().lower()}."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # 3. Lock and inspect ALL child SellerOrders
+            seller_orders = list(order.seller_orders.select_for_update().select_related("seller"))
+
+            # Disallow cancellation if ANY vendor has started processing or shipped
+            blocked_statuses = {
+                SellerOrder.SellerOrderStatus.PROCESSING,
+                SellerOrder.SellerOrderStatus.SHIPPED,
+                SellerOrder.SellerOrderStatus.DELIVERED,
+            }
+
+            active_fulfillments = [
+                so.seller.business_name
+                for so in seller_orders
+                if so.status in blocked_statuses
+            ]
+
+            if active_fulfillments:
+                stores_str = ", ".join(active_fulfillments)
+                return Response(
+                    {
+                        "detail": (
+                            f"Cannot cancel this order because items from [{stores_str}] "
+                            f"are already being processed or have been shipped. "
+                            f"Please contact customer support for returns."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # 4. Calculate total quantity ordered per product
             qty_by_product_id = dict(
                 order.order_items.order_by()
                 .values("product_id")
@@ -489,6 +895,7 @@ class OrderDetailView(APIView):
 
             now = timezone.now()
 
+            # 5. Lock affected products in ascending ID order and restore stock
             if qty_by_product_id:
                 products = list(
                     Product.objects.select_for_update()
@@ -507,6 +914,13 @@ class OrderDetailView(APIView):
 
                 Product.objects.bulk_update(products, ["stock", "updated_at"])
 
+            # 6. Synchronize: Mark all child SellerOrders as CANCELLED
+            order.seller_orders.all().update(
+                status=SellerOrder.SellerOrderStatus.CANCELLED,
+                updated_at=now,
+            )
+
+            # 7. Mark parent Order as CANCELLED
             order.status = Order.StatusChoices.CANCELLED
             order.updated_at = now
             order.save(update_fields=["status", "updated_at"])
@@ -515,11 +929,16 @@ class OrderDetailView(APIView):
         return Response(serializer.data, status=status.HTTP_200_OK)
 
 
+# ==========================================
+# VENDOR DASHBOARD ORDERS
+# ==========================================
+
 class SellerOrderListView(ListAPIView):
     """GET /api/seller/orders/ -> Vendor views all sub-orders assigned to their store."""
-
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsSeller]
     serializer_class = SellerOrderSerializer
+    pagination_class = OrderPagination  # 👈 Explicit pagination
+
 
     def get_queryset(self):
         return (
@@ -533,26 +952,97 @@ class SellerOrderListView(ListAPIView):
 class SellerOrderDetailView(APIView):
     """
     PATCH /api/seller/orders/<pk>/
-    Vendor updates status of their sub-order (e.g., PENDING -> SHIPPED).
+    Vendor updates fulfillment status.
+    - Validates state machine rules.
+    - If vendor CANCELS, restores inventory stock atomically.
+    - Automatically syncs parent Order status.
     """
+    permission_classes = [IsAuthenticated, IsSeller, IsVendorOrderOwner]
 
-    permission_classes = [IsAuthenticated]
-
+    @transaction.atomic
     def patch(self, request, pk):
+        # 1. Lock the sub-order row
         seller_order = get_object_or_404(
-            SellerOrder, pk=pk, seller__user=self.request.user
+            SellerOrder.objects.select_for_update().select_related("order"),
+            pk=pk,
         )
+        self.check_object_permissions(request, seller_order)
+
+        previous_status = seller_order.status
+
         serializer = SellerOrderUpdateSerializer(
             seller_order, data=request.data, partial=True
         )
         serializer.is_valid(raise_exception=True)
+        new_status = serializer.validated_data.get("status", previous_status)
+
+        # 2. If status didn't change, return early
+        if previous_status == new_status:
+            return Response(SellerOrderSerializer(seller_order).data)
+
+        # 3. 🛑 ATOMIC STOCK RESTORATION ON VENDOR CANCELLATION
+        if new_status == SellerOrder.SellerOrderStatus.CANCELLED:
+            # Aggregate total quantities per product for this vendor's sub-order
+            qty_by_product_id = dict(
+                seller_order.items.order_by()
+                .values("product_id")
+                .annotate(total_qty=Sum("quantity"))
+                .values_list("product_id", "total_qty")
+            )
+
+            now = timezone.now()
+
+            if qty_by_product_id:
+                # Lock products in ascending primary key order (deadlock prevention)
+                products = list(
+                    Product.objects.select_for_update()
+                    .filter(pk__in=qty_by_product_id)
+                    .order_by("pk")
+                )
+
+                for product in products:
+                    product.stock += qty_by_product_id[product.pk]
+                    product.updated_at = now
+
+                Product.objects.bulk_update(products, ["stock", "updated_at"])
+
+        # 4. Save the new status
         serializer.save()
-        return Response(SellerOrderSerializer(seller_order).data)
 
+        # 5. 🔄 AUTO-SYNC PARENT ORDER STATUS
+        parent_order = Order.objects.select_for_update().get(pk=seller_order.order_id)
+        sibling_statuses = list(
+            parent_order.seller_orders.values_list("status", flat=True)
+        )
 
-class AdminOrderListView(ListAPIView):
-    """GET /api/admin/orders/ -> Superadmin view of all platform transactions."""
+        now = timezone.now()
 
-    permission_classes = [IsAuthenticated, IsAdminUser]
-    serializer_class = AdminOrderSerializer
-    queryset = Order.objects.all().order_by("-created_at")
+        # Case A: If ALL vendor sub-orders are CANCELLED -> Parent Order is CANCELLED
+        if all(s == SellerOrder.SellerOrderStatus.CANCELLED for s in sibling_statuses):
+            parent_order.status = Order.StatusChoices.CANCELLED
+            parent_order.updated_at = now
+            parent_order.save(update_fields=["status", "updated_at"])
+
+        else:
+            # Filter out cancelled sub-orders to check remaining active shipments
+            active_statuses = [
+                s for s in sibling_statuses 
+                if s != SellerOrder.SellerOrderStatus.CANCELLED
+            ]
+
+            # Case B: If all active sub-orders are DELIVERED -> Parent Order is DELIVERED
+            if active_statuses and all(s == SellerOrder.SellerOrderStatus.DELIVERED for s in active_statuses):
+                parent_order.status = Order.StatusChoices.DELIVERED
+                parent_order.updated_at = now
+                parent_order.save(update_fields=["status", "updated_at"])
+
+            # Case C: If all active sub-orders are SHIPPED (or mix of SHIPPED/DELIVERED) -> Parent is SHIPPED
+            elif active_statuses and all(
+                s in [SellerOrder.SellerOrderStatus.SHIPPED, SellerOrder.SellerOrderStatus.DELIVERED] 
+                for s in active_statuses
+            ):
+                parent_order.status = Order.StatusChoices.SHIPPED
+                parent_order.updated_at = now
+                parent_order.save(update_fields=["status", "updated_at"])
+
+        return Response(SellerOrderSerializer(seller_order).data) 

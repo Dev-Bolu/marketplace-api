@@ -10,17 +10,23 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+import os
 from pathlib import Path
+from datetime import timedelta
+from dotenv import load_dotenv
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+load_dotenv()
 
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure--4gisdt(2d_9eu19i&pz#&o(%122gc93p366@^13m6e@feb9)y'
+SECRET_KEY = os.environ["SECRET_KEY"]
+
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
@@ -28,19 +34,24 @@ DEBUG = True
 ALLOWED_HOSTS = []
 
 
-# Application definition
-
 INSTALLED_APPS = [
-    'django.contrib.admin',
-    'django.contrib.auth',
-    'django.contrib.contenttypes',
-    'django.contrib.sessions',
-    'django.contrib.messages',
-    'django.contrib.staticfiles',
-    'rest_framework',
-    'django_filters',
-    'marketplace',
-    'phonenumber_field',
+    # Django core apps...
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "django.contrib.messages",
+    "django.contrib.staticfiles",
+    
+    # Third-party apps
+    "rest_framework",
+    "rest_framework_simplejwt",
+    "rest_framework_simplejwt.token_blacklist",  # 👈 Enables refresh token blacklisting
+    "phonenumber_field",
+    "django_filters",
+    
+    # Local apps
+    "marketplace",
 ]
 
 PHONENUMBER_DEFAULT_REGION = "NG"  # Change to your default country code (US, GB, etc.)
@@ -80,13 +91,13 @@ WSGI_APPLICATION = 'config.wsgi.application'
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 
 DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.postgresql',
-        'NAME': 'marketplace_db',      # Your PostgreSQL database name
-        'USER': 'postgres',            # Your PostgreSQL username
-        'PASSWORD': '17/55Ej041',   # Your PostgreSQL password
-        'HOST': '127.0.0.1',           # Or 'localhost'
-        'PORT': '5432',                # Default PostgreSQL port
+    "default": {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": os.environ.get("DB_NAME", "marketplace_db"),
+        "USER": os.environ.get("DB_USER", "postgres"),
+        "PASSWORD": os.environ["DB_PASSWORD"],
+        "HOST": os.environ.get("DB_HOST", "127.0.0.1"),
+        "PORT": os.environ.get("DB_PORT", "5432"),
     }
 }
 
@@ -131,16 +142,79 @@ STATIC_URL = 'static/'
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
-MAILERS = {
-    'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
-    },
-}
+# settings.py (Production)
+EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+EMAIL_HOST = os.environ.get("EMAIL_HOST", "smtp.sendgrid.net")
+EMAIL_PORT = int(os.environ.get("EMAIL_PORT", 587))
+EMAIL_USE_TLS = True
+EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER", "apikey")
+EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "")
+DEFAULT_FROM_EMAIL = os.environ.get(
+    "DEFAULT_FROM_EMAIL", "Marketplace <noreply@yourmarketplace.com>"
+)
+SERVER_EMAIL = DEFAULT_FROM_EMAIL
 
 REST_FRAMEWORK = {
-    "DEFAULT_AUTHENTICATION_CLASSES": [
+    # 1. SECURITY: Default to 'IsAuthenticated'. 
+    # Views must explicitly declare permission_classes = [AllowAny] to be public.
+    "DEFAULT_PERMISSION_CLASSES": (
+        "rest_framework.permissions.IsAuthenticated",
+    ),
+
+    # 2. AUTHENTICATION: Enforce JWT headers across all requests
+    "DEFAULT_AUTHENTICATION_CLASSES": (
         "rest_framework_simplejwt.authentication.JWTAuthentication",
+    ),
+
+    # 3. GLOBAL PAGINATION: Prevent memory exhaustion on large datasets
+    "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
+    "PAGE_SIZE": 12,
+
+    # 4. RATE LIMITING (THROTTLING): Defend against DDoS, scrapers, and brute-force
+    "DEFAULT_THROTTLE_CLASSES": [
+        "rest_framework.throttling.AnonRateThrottle",
+        "rest_framework.throttling.UserRateThrottle",
+        "rest_framework.throttling.ScopedRateThrottle",
     ],
-    
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": "100/hour",       # Max 100 requests/hr for unauthenticated guests
+        "user": "1000/hour",      # Max 1000 requests/hr for authenticated buyers/sellers
+        "auth": "5/minute",       # Max 5 login/token attempts per minute per IP
+        "register": "3/minute",   # Max 3 registrations per minute per IP
+    },
+
+    # 5. FILTERING
+    "DEFAULT_FILTER_BACKENDS": [
+        "django_filters.rest_framework.DjangoFilterBackend",
+        "rest_framework.filters.SearchFilter",
+        "rest_framework.filters.OrderingFilter",
+    ],
 }
+
+SIMPLE_JWT = {
+    # Access tokens should be short-lived to minimize damage if intercepted
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=15),
+    
+    # Refresh tokens allow users to stay logged in without re-entering passwords
+    "REFRESH_TOKEN_LIFETIME": timedelta(days=7),
+    
+    # Token Rotation: Every time a refresh token is used, issue a brand new one
+    "ROTATE_REFRESH_TOKENS": True,
+    
+    # Blacklist the old refresh token immediately after rotation
+    "BLACKLIST_AFTER_ROTATION": True,
+    
+    # Update Django's auth_user.last_login timestamp upon token issuance
+    "UPDATE_LAST_LOGIN": True,
+
+    "ALGORITHM": "HS256",
+    "SIGNING_KEY": SECRET_KEY,
+    "AUTH_HEADER_TYPES": ("Bearer",),
+    "AUTH_HEADER_NAME": "HTTP_AUTHORIZATION",
+    "USER_ID_FIELD": "id",
+    "USER_ID_CLAIM": "user_id",
+}
+
+MEDIA_URL = "/media/"
+MEDIA_ROOT = BASE_DIR / "media"
 

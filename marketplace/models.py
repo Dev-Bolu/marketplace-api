@@ -1,15 +1,22 @@
+
 from decimal import Decimal
 from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator
 from django.db import models
+from django.db.models import CheckConstraint, Q, UniqueConstraint
 from django.utils.text import slugify
 from phonenumber_field.modelfields import PhoneNumberField
 
 
+# ==========================================
+# SELLER PROFILE
+# ==========================================
+
 class SellerProfile(models.Model):
     user = models.OneToOneField(User, on_delete=models.CASCADE)
     business_name = models.CharField(max_length=100)
-    phone_number = PhoneNumberField(blank=True, null=True, unique=True)
+    phone_number = PhoneNumberField(unique=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -17,46 +24,155 @@ class SellerProfile(models.Model):
         return self.business_name
 
 
+# ==========================================
+# STORE (Globally Unique Slug)
+# ==========================================
+
 class Store(models.Model):
+    """
+    Represents an independent storefront owned by a registered SellerProfile.
+    """
     seller = models.ForeignKey(
-        SellerProfile, on_delete=models.CASCADE, related_name="stores"
+        SellerProfile,
+        on_delete=models.CASCADE,
+        related_name="stores",
     )
-    store_name = models.CharField(max_length=100)
-    description = models.TextField(blank=True)
-    location = models.CharField(max_length=255, blank=True)
-    is_active = models.BooleanField(default=True)
+    store_name = models.CharField(
+        max_length=100,
+        unique=True,
+        help_text="Globally unique public name of the store.",
+    )
+    slug = models.SlugField(
+        max_length=120,
+        unique=True,
+        blank=True,
+        help_text="URL-friendly identifier generated automatically.",
+    )
+    description = models.TextField(
+        blank=True,
+        help_text="A brief overview of what this store sells.",
+    )
+    location = models.CharField(
+        max_length=255,
+        blank=True,
+        help_text="Physical address or operational city/state.",
+    )
+    is_active = models.BooleanField(
+        default=True,
+        help_text="Designates whether this store is open for business.",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["store_name"]),
+            models.Index(fields=["is_active"]),
+            models.Index(fields=["created_at"]),
+        ]
+
+    @classmethod
+    def from_db(cls, db, field_names, values, **kwargs):
+        instance = super().from_db(db, field_names, values, **kwargs)
+        instance._loaded_store_name = instance.store_name
+        return instance
+
+    def _generate_unique_slug(self):
+        base_slug = slugify(self.store_name)
+        slug = base_slug
+        counter = 2
+        while Store.objects.filter(slug=slug).exclude(pk=self.pk).exists():
+            slug = f"{base_slug}-{counter}"
+            counter += 1
+        return slug
+
+    def save(self, *args, **kwargs):
+        loaded_name = getattr(self, "_loaded_store_name", None)
+        # Regenerate slug if empty OR if store_name was updated
+        if not self.slug or loaded_name != self.store_name:
+            self.slug = self._generate_unique_slug()
+            update_fields = kwargs.get("update_fields")
+            if update_fields is not None:
+                kwargs["update_fields"] = set(update_fields) | {"slug"}
+
+        super().save(*args, **kwargs)
+        self._loaded_store_name = self.store_name
 
     def __str__(self):
         return self.store_name
 
 
+# ==========================================
+# CATEGORY (Store-Scoped Slug)
+# ==========================================
+
 class Category(models.Model):
+    store = models.ForeignKey(
+        Store,
+        on_delete=models.CASCADE,
+        related_name="categories",
+    )
     name = models.CharField(max_length=100)
-    slug = models.SlugField(unique=True, blank=True)
+    slug = models.SlugField(max_length=120, blank=True)
     description = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    class Meta:
+        constraints = [
+            UniqueConstraint(
+                fields=["store", "slug"],
+                name="unique_store_category_slug",
+            ),
+            UniqueConstraint(
+                fields=["store", "name"],
+                name="unique_store_category_name",
+            ),
+        ]
+        verbose_name_plural = "Categories"
+
+    @classmethod
+    def from_db(cls, db, field_names, values, **kwargs):
+        instance = super().from_db(db, field_names, values, **kwargs)
+        instance._loaded_name = instance.name
+        return instance
+
+    def _generate_unique_slug(self):
+        base_slug = slugify(self.name)
+        slug = base_slug
+        counter = 2
+        # Scoped collision lookup: checks only categories in THIS store
+        while Category.objects.filter(store=self.store, slug=slug).exclude(pk=self.pk).exists():
+            slug = f"{base_slug}-{counter}"
+            counter += 1
+        return slug
+
     def save(self, *args, **kwargs):
-        if not self.slug:
-            base_slug = slugify(self.name)
-            slug = base_slug
-            counter = 2
-            while Category.objects.filter(slug=slug).exists():
-                slug = f"{base_slug}-{counter}"
-                counter += 1
-            self.slug = slug
+        loaded_name = getattr(self, "_loaded_name", None)
+        # Regenerate slug if empty OR if category name was updated
+        if not self.slug or loaded_name != self.name:
+            self.slug = self._generate_unique_slug()
+            update_fields = kwargs.get("update_fields")
+            if update_fields is not None:
+                kwargs["update_fields"] = set(update_fields) | {"slug"}
+
         super().save(*args, **kwargs)
+        self._loaded_name = self.name
 
     def __str__(self):
-        return self.name
+        return f"{self.name} ({self.store.store_name})"
 
+
+# ==========================================
+# PRODUCT (Store-Scoped Slug)
+# ==========================================
 
 class Product(models.Model):
     store = models.ForeignKey(
-        Store, on_delete=models.CASCADE, related_name="products"
+        Store,
+        on_delete=models.CASCADE,
+        related_name="products",
     )
     category = models.ForeignKey(
         Category,
@@ -65,21 +181,101 @@ class Product(models.Model):
         blank=True,
         related_name="products",
     )
-    name = models.CharField(max_length=100)
+    name = models.CharField(max_length=150)
+    slug = models.SlugField(max_length=170, blank=True)
     description = models.TextField(blank=True)
     price = models.DecimalField(
         max_digits=10,
         decimal_places=2,
         validators=[MinValueValidator(Decimal("0.01"))],
     )
-    stock = models.PositiveIntegerField()
-    is_active = models.BooleanField(default=True)
+    image = models.ImageField(
+        upload_to="products/%Y/%m/",
+        blank=True,
+        null=True,
+    )
+    stock = models.PositiveIntegerField(default=0)
+    is_active = models.BooleanField(
+        default=True,
+        help_text="Soft-delete or disable visibility in marketplace.",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
-    def __str__(self):
-        return self.name
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            UniqueConstraint(
+                fields=["store", "name"],
+                name="unique_store_product_name",
+            ),
+            UniqueConstraint(
+                fields=["store", "slug"],
+                name="unique_store_product_slug",
+            ),
+            CheckConstraint(
+                condition=Q(stock__gte=0),
+                name="product_stock_non_negative",
+            ),
+            CheckConstraint(
+                condition=Q(price__gt=Decimal("0.00")),
+                name="product_price_strictly_positive",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["store", "is_active"]),
+            models.Index(fields=["category", "is_active"]),
+            models.Index(fields=["price"]),
+            models.Index(fields=["-created_at"]),
+        ]
 
+    @classmethod
+    def from_db(cls, db, field_names, values, **kwargs):
+        instance = super().from_db(db, field_names, values, **kwargs)
+        instance._loaded_name = instance.name
+        return instance
+
+    def _generate_unique_slug(self):
+        base_slug = slugify(self.name)
+        slug = base_slug
+        counter = 2
+        # Scoped collision lookup: checks only products in THIS store
+        while Product.objects.filter(store=self.store, slug=slug).exclude(pk=self.pk).exists():
+            slug = f"{base_slug}-{counter}"
+            counter += 1
+        return slug
+
+    def clean(self):
+        super().clean()
+        if self.category and self.category.store_id != self.store_id:
+            raise ValidationError(
+                {"category": "The selected category does not belong to this store."}
+            )
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields")
+
+        # ⚡ FAST PATH: Skip slug generation & full_clean when updating operational fields
+        OPERATIONAL_FIELDS = {"stock", "updated_at", "is_active"}
+        if update_fields and set(update_fields).issubset(OPERATIONAL_FIELDS):
+            super().save(*args, **kwargs)
+            return
+
+        # FULL PATH: Only run slug check and validation on creates or full field updates
+        loaded_name = getattr(self, "_loaded_name", None)
+        if not self.slug or loaded_name != self.name:
+            self.slug = self._generate_unique_slug()
+            if update_fields is not None:
+                kwargs["update_fields"] = set(update_fields) | {"slug"}
+
+        self.full_clean()
+        super().save(*args, **kwargs)
+        self._loaded_name = self.name
+
+
+# ==========================================
+# CART & CART ITEM
+# ==========================================
 
 class Cart(models.Model):
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name="cart")
@@ -121,6 +317,10 @@ class CartItem(models.Model):
     def __str__(self):
         return f"{self.quantity} x {self.product.name}"
 
+
+# ==========================================
+# ORDER, SELLER ORDER & ORDER ITEM
+# ==========================================
 
 class Order(models.Model):
     class StatusChoices(models.TextChoices):
@@ -167,7 +367,7 @@ class SellerOrder(models.Model):
         Order, on_delete=models.CASCADE, related_name="seller_orders"
     )
     seller = models.ForeignKey(
-        SellerProfile, on_delete=models.CASCADE, related_name="seller_orders"
+        SellerProfile, on_delete=models.PROTECT, related_name="seller_orders"
     )
     status = models.CharField(
         max_length=20,
@@ -201,7 +401,7 @@ class OrderItem(models.Model):
     )
     seller_order = models.ForeignKey(
         SellerOrder,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="items",
         null=True,
         blank=True,
