@@ -20,6 +20,8 @@ from .models import (
     SellerOrder,
     SellerProfile,
     Store,
+    Payment,
+    
 )
 from .permissions import (
     IsBuyerOrderOwner,
@@ -52,6 +54,8 @@ from django.db.models import ProtectedError
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from .pagination import OrderPagination, StandardPagination
+import uuid
+from .paystack import PaystackService
 
 class ThrottledTokenObtainPairView(TokenObtainPairView):
     """
@@ -1046,3 +1050,208 @@ class SellerOrderDetailView(APIView):
                 parent_order.save(update_fields=["status", "updated_at"])
 
         return Response(SellerOrderSerializer(seller_order).data) 
+    
+    
+
+class InitiatePaymentView(APIView):
+    """
+    POST /api/orders/<pk>/pay/
+    Generates a secure Paystack checkout authorization URL.
+    """
+    permission_classes = [IsAuthenticated, IsBuyerOrderOwner]
+
+    def post(self, request, pk):
+        order = get_object_or_404(Order, pk=pk)
+        self.check_object_permissions(request, order)
+
+        # 1. Status Guard
+        if order.status == Order.StatusChoices.PAID:
+            return Response(
+                {"detail": "This order is already paid."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if order.status == Order.StatusChoices.CANCELLED:
+            return Response(
+                {"detail": "Cannot pay for a cancelled order."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # 2. Convert NGN Decimal to Kobo (multiply by 100)
+        amount_kobo = int(order.total_amount * 100)
+
+        # 3. Generate Unique Reference: e.g. ORD-12-a1b2c3d4
+        reference = f"ORD-{order.id}-{uuid.uuid4().hex[:8]}"
+
+        # 4. Initialize with Paystack
+        buyer_email = request.user.email or f"buyer_{request.user.id}@marketplace.com"
+        paystack_data = PaystackService.initialize_transaction(
+            email=buyer_email,
+            amount_kobo=amount_kobo,
+            reference=reference,
+        )
+
+        if not paystack_data.get("status"):
+            return Response(
+                {
+                    "detail": "Failed to initialize payment gateway.",
+                    "gateway_error": paystack_data.get("message"),
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        # 5. Create Payment record in DB
+        Payment.objects.create(
+            order=order,
+            reference=reference,
+            amount=order.total_amount,
+            status=Payment.StatusChoices.PENDING,
+            paystack_response=paystack_data.get("data", {}),
+        )
+
+        # 6. Return Checkout URL to buyer
+        return Response(
+            {
+                "order_id": order.id,
+                "reference": reference,
+                "amount": str(order.total_amount),
+                "authorization_url": paystack_data["data"]["authorization_url"],
+                "access_code": paystack_data["data"]["access_code"],
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class PaystackWebhookView(APIView):
+    """
+    POST /api/payments/webhook/
+    Public webhook receiver called directly by Paystack servers.
+    Validates HMAC SHA512 signature and updates order status atomically.
+    """
+    permission_classes = [AllowAny]
+    authentication_classes = []  # No JWT needed for external webhooks
+
+    def post(self, request):
+        # 1. Cryptographic HMAC Verification
+        signature = request.META.get("HTTP_X_PAYSTACK_SIGNATURE")
+        if not PaystackService.verify_webhook_signature(request.body, signature):
+            return Response(
+                {"detail": "Invalid signature."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        event = request.data.get("event")
+        payload_data = request.data.get("data", {})
+
+        # We only care about successful charges
+        if event != "charge.success":
+            return Response({"status": "ignored"}, status=status.HTTP_200_OK)
+
+        reference = payload_data.get("reference")
+        paid_amount_kobo = payload_data.get("amount")
+
+        # 2. Atomic Order & Payment State Transition
+        with transaction.atomic():
+            try:
+                payment = (
+                    Payment.objects.select_for_update()
+                    .select_related("order")
+                    .get(reference=reference)
+                )
+            except Payment.DoesNotExist:
+                return Response(
+                    {"detail": "Payment reference not found."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            # Idempotency guard: Don't process twice if Paystack retries the webhook
+            if payment.status == Payment.StatusChoices.SUCCESS:
+                return Response({"status": "already_processed"}, status=status.HTTP_200_OK)
+
+            # Amount verification (prevent underpaid manipulation)
+            expected_kobo = int(payment.amount * 100)
+            if paid_amount_kobo < expected_kobo:
+                payment.status = Payment.StatusChoices.FAILED
+                payment.save(update_fields=["status", "updated_at"])
+                return Response(
+                    {"detail": "Paid amount is less than order amount."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            now = timezone.now()
+
+            # Mark Payment as SUCCESS
+            payment.status = Payment.StatusChoices.SUCCESS
+            payment.paystack_response = payload_data
+            payment.save(update_fields=["status", "paystack_response", "updated_at"])
+
+            # Flip Parent Order to PAID
+            order = payment.order
+            order.status = Order.StatusChoices.PAID
+            order.updated_at = now
+            order.save(update_fields=["status", "updated_at"])
+
+            # Flip all child SellerOrders to PROCESSING (Alert vendors to pack goods)
+            order.seller_orders.all().update(
+                status=SellerOrder.SellerOrderStatus.PROCESSING,
+                updated_at=now,
+            )
+
+        return Response({"status": "success"}, status=status.HTTP_200_OK)
+
+
+class VerifyPaymentView(APIView):
+    """
+    GET /api/orders/<pk>/verify-payment/?reference=<ref>
+    Manual verification fallback for buyers/clients if webhook is delayed.
+    """
+    permission_classes = [IsAuthenticated, IsBuyerOrderOwner]
+
+    def get(self, request, pk):
+        order = get_object_or_404(Order, pk=pk)
+        self.check_object_permissions(request, order)
+
+        reference = request.query_params.get("reference")
+        if not reference:
+            return Response(
+                {"detail": "Missing query param 'reference'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        payment = get_object_or_404(Payment, order=order, reference=reference)
+
+        # If already success, return immediately
+        if payment.status == Payment.StatusChoices.SUCCESS:
+            return Response(
+                {"status": "SUCCESS", "order": BuyerOrderSerializer(order).data},
+                status=status.HTTP_200_OK,
+            )
+
+        # Query Paystack directly
+        verify_data = PaystackService.verify_transaction(reference)
+        gateway_data = verify_data.get("data", {})
+
+        if verify_data.get("status") and gateway_data.get("status") == "success":
+            with transaction.atomic():
+                now = timezone.now()
+                payment.status = Payment.StatusChoices.SUCCESS
+                payment.paystack_response = gateway_data
+                payment.save(update_fields=["status", "paystack_response", "updated_at"])
+
+                order.status = Order.StatusChoices.PAID
+                order.updated_at = now
+                order.save(update_fields=["status", "updated_at"])
+
+                order.seller_orders.all().update(
+                    status=SellerOrder.SellerOrderStatus.PROCESSING,
+                    updated_at=now,
+                )
+
+            return Response(
+                {"status": "SUCCESS", "order": BuyerOrderSerializer(order).data},
+                status=status.HTTP_200_OK,
+            )
+
+        return Response(
+            {"status": payment.status, "detail": "Payment not yet confirmed."},
+            status=status.HTTP_200_OK,
+        )

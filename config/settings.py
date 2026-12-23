@@ -42,7 +42,6 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
-    
     # Third-party apps
     "rest_framework",
     "rest_framework_simplejwt",
@@ -58,34 +57,34 @@ PHONENUMBER_DEFAULT_REGION = "NG"  # Change to your default country code (US, GB
 PHONENUMBER_DB_FORMAT = "E164"
 
 MIDDLEWARE = [
-    'django.middleware.security.SecurityMiddleware',
+    "django.middleware.security.SecurityMiddleware",
     "corsheaders.middleware.CorsMiddleware",
-    'django.contrib.sessions.middleware.SessionMiddleware',
-    'django.middleware.common.CommonMiddleware',
-    'django.middleware.csrf.CsrfViewMiddleware',
-    'django.contrib.auth.middleware.AuthenticationMiddleware',
-    'django.contrib.messages.middleware.MessageMiddleware',
-    'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.middleware.common.CommonMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "django.contrib.messages.middleware.MessageMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
 
-ROOT_URLCONF = 'config.urls'
+ROOT_URLCONF = "config.urls"
 
 TEMPLATES = [
     {
-        'BACKEND': 'django.template.backends.django.DjangoTemplates',
-        'DIRS': [],
-        'APP_DIRS': True,
-        'OPTIONS': {
-            'context_processors': [
-                'django.template.context_processors.request',
-                'django.contrib.auth.context_processors.auth',
-                'django.contrib.messages.context_processors.messages',
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "DIRS": [],
+        "APP_DIRS": True,
+        "OPTIONS": {
+            "context_processors": [
+                "django.template.context_processors.request",
+                "django.contrib.auth.context_processors.auth",
+                "django.contrib.messages.context_processors.messages",
             ],
         },
     },
 ]
 
-WSGI_APPLICATION = 'config.wsgi.application'
+WSGI_APPLICATION = "config.wsgi.application"
 
 
 # Database
@@ -108,16 +107,16 @@ DATABASES = {
 
 AUTH_PASSWORD_VALIDATORS = [
     {
-        'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator',
+        "NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator",
     },
     {
-        'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator',
+        "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
     },
     {
-        'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator',
+        "NAME": "django.contrib.auth.password_validation.CommonPasswordValidator",
     },
     {
-        'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator',
+        "NAME": "django.contrib.auth.password_validation.NumericPasswordValidator",
     },
 ]
 
@@ -125,9 +124,9 @@ AUTH_PASSWORD_VALIDATORS = [
 # Internationalization
 # https://docs.djangoproject.com/en/6.1/topics/i18n/
 
-LANGUAGE_CODE = 'en-us'
+LANGUAGE_CODE = "en-us"
 
-TIME_ZONE = 'UTC'
+TIME_ZONE = "UTC"
 
 USE_I18N = True
 
@@ -137,7 +136,7 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
-STATIC_URL = 'static/'
+STATIC_URL = "static/"
 
 
 # Email
@@ -156,21 +155,16 @@ DEFAULT_FROM_EMAIL = os.environ.get(
 SERVER_EMAIL = DEFAULT_FROM_EMAIL
 
 REST_FRAMEWORK = {
-    # 1. SECURITY: Default to 'IsAuthenticated'. 
+    # 1. SECURITY: Default to 'IsAuthenticated'.
     # Views must explicitly declare permission_classes = [AllowAny] to be public.
-    "DEFAULT_PERMISSION_CLASSES": (
-        "rest_framework.permissions.IsAuthenticated",
-    ),
-
+    "DEFAULT_PERMISSION_CLASSES": ("rest_framework.permissions.IsAuthenticated",),
     # 2. AUTHENTICATION: Enforce JWT headers across all requests
     "DEFAULT_AUTHENTICATION_CLASSES": (
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ),
-
     # 3. GLOBAL PAGINATION: Prevent memory exhaustion on large datasets
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 12,
-
     # 4. RATE LIMITING (THROTTLING): Defend against DDoS, scrapers, and brute-force
     "DEFAULT_THROTTLE_CLASSES": [
         "rest_framework.throttling.AnonRateThrottle",
@@ -178,12 +172,11 @@ REST_FRAMEWORK = {
         "rest_framework.throttling.ScopedRateThrottle",
     ],
     "DEFAULT_THROTTLE_RATES": {
-        "anon": "100/hour",       # Max 100 requests/hr for unauthenticated guests
-        "user": "1000/hour",      # Max 1000 requests/hr for authenticated buyers/sellers
-        "auth": "5/minute",       # Max 5 login/token attempts per minute per IP
-        "register": "3/minute",   # Max 3 registrations per minute per IP
+        "anon": "100/hour",  # Max 100 requests/hr for unauthenticated guests
+        "user": "1000/hour",  # Max 1000 requests/hr for authenticated buyers/sellers
+        "auth": "5/minute",  # Max 5 login/token attempts per minute per IP
+        "register": "3/minute",  # Max 3 registrations per minute per IP
     },
-
     # 5. FILTERING
     "DEFAULT_FILTER_BACKENDS": [
         "django_filters.rest_framework.DjangoFilterBackend",
@@ -195,19 +188,14 @@ REST_FRAMEWORK = {
 SIMPLE_JWT = {
     # Access tokens should be short-lived to minimize damage if intercepted
     "ACCESS_TOKEN_LIFETIME": timedelta(minutes=15),
-    
     # Refresh tokens allow users to stay logged in without re-entering passwords
     "REFRESH_TOKEN_LIFETIME": timedelta(days=7),
-    
     # Token Rotation: Every time a refresh token is used, issue a brand new one
     "ROTATE_REFRESH_TOKENS": True,
-    
     # Blacklist the old refresh token immediately after rotation
     "BLACKLIST_AFTER_ROTATION": True,
-    
     # Update Django's auth_user.last_login timestamp upon token issuance
     "UPDATE_LAST_LOGIN": True,
-
     "ALGORITHM": "HS256",
     "SIGNING_KEY": SECRET_KEY,
     "AUTH_HEADER_TYPES": ("Bearer",),
@@ -225,6 +213,16 @@ CORS_ALLOWED_ORIGINS = [
 # Required if your frontend sends Authorization headers (JWT) or cookies across origins
 CORS_ALLOW_CREDENTIALS = True
 
+
+
+PAYSTACK_SECRET_KEY = os.environ.get(
+    "PAYSTACK_SECRET_KEY", 
+    "sk_test_0e5f573a5b49ae42d5586dc674b9ae4ccba46d88"  # Replace with your test secret key
+)
+PAYSTACK_PUBLIC_KEY = os.environ.get(
+    "PAYSTACK_PUBLIC_KEY", 
+    "pk_test_5bc662e4c492897805ce5c8b775c8b3a08caea6a"  # Replace with your test public key
+)
 
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"

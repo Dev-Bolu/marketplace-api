@@ -74,4 +74,10 @@ urlpatterns = [
     # Auth endpoints protected by 5/minute rate limit
     path("token/", ThrottledTokenObtainPairView.as_view(), name="token-obtain-pair"),
     path("token/refresh/", ThrottledTokenRefreshView.as_view(), name="token-refresh"),
+    
+    path("orders/<int:pk>/pay/", views.InitiatePaymentView.as_view(), name="order-pay"),
+    # Manual verification fallback
+    path("orders/<int:pk>/verify-payment/", views.VerifyPaymentView.as_view(), name="order-verify-payment"),
+    # External Paystack Webhook Receiver
+    path("payments/webhook/", views.PaystackWebhookView.as_view(), name="paystack-webhook"),
 ]

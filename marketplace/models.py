@@ -423,3 +423,47 @@ class OrderItem(models.Model):
 
     def __str__(self):
         return f"{self.quantity} x {self.product_name} (Order #{self.order.id})"
+
+
+# Add this to models.py:
+
+class Payment(models.Model):
+    class StatusChoices(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        SUCCESS = "SUCCESS", "Success"
+        FAILED = "FAILED", "Failed"
+
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.CASCADE,
+        related_name="payments",
+    )
+    reference = models.CharField(
+        max_length=100,
+        unique=True,
+        help_text="Unique transaction reference sent to Paystack.",
+    )
+    amount = models.DecimalField(max_digits=20, decimal_places=2)
+    currency = models.CharField(max_length=10, default="NGN")
+    status = models.CharField(
+        max_length=20,
+        choices=StatusChoices.choices,
+        default=StatusChoices.PENDING,
+    )
+    paystack_response = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Audit log of gateway response payload.",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["reference"]),
+            models.Index(fields=["status"]),
+        ]
+
+    def __str__(self):
+        return f"Payment {self.reference} - Order #{self.order.id} ({self.status})"
