@@ -215,15 +215,8 @@ CORS_ALLOW_CREDENTIALS = True
 
 
 
-PAYSTACK_SECRET_KEY = os.environ.get(
-    "PAYSTACK_SECRET_KEY", 
-    "sk_test_0e5f573a5b49ae42d5586dc674b9ae4ccba46d88"  # Replace with your test secret key
-)
-PAYSTACK_PUBLIC_KEY = os.environ.get(
-    "PAYSTACK_PUBLIC_KEY", 
-    "pk_test_5bc662e4c492897805ce5c8b775c8b3a08caea6a"  # Replace with your test public key
-)
-
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
 
+PAYSTACK_SECRET_KEY = os.environ.get("PAYSTACK_SECRET_KEY", "")
+PAYSTACK_PUBLIC_KEY = os.environ.get("PAYSTACK_PUBLIC_KEY", "")
