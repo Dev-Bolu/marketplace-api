@@ -45,6 +45,9 @@ urlpatterns = [
     path("products/me/", views.MyProductListView.as_view(), name="my-product-list"),
     path("products/me/<int:pk>/", views.MyProductDetailView.as_view(), name="my-product-detail"),
     path("products/<int:pk>/", views.ProductDetailView.as_view(), name="product-detail"),
+    path("products/<int:product_id>/reviews/", views.ProductReviewListCreateView.as_view(), name="product-review-list-create"),
+    # Review details & author edits
+    path("reviews/<int:pk>/", views.ReviewDetailView.as_view(), name="review-detail"),
 
     # ==========================================
     # CART & CART ITEMS

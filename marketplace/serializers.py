@@ -17,11 +17,13 @@ from .models import (
     SellerOrder,
     SellerProfile,
     Store,
+    Review,
 )
 
 from rest_framework.exceptions import PermissionDenied
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db.models import Avg
 
 
 
@@ -315,6 +317,10 @@ class ProductSerializer(serializers.ModelSerializer):
         decimal_places=2,
         coerce_to_string=True,
     )
+    
+     # ⭐ Star rating aggregations:
+    average_rating = serializers.SerializerMethodField()
+    reviews_count = serializers.SerializerMethodField()
 
     class Meta:
         model = Product
@@ -332,6 +338,8 @@ class ProductSerializer(serializers.ModelSerializer):
             "image",
             "stock",
             "is_active",
+            "average_rating", 
+            "reviews_count",
             "created_at",
             "updated_at",
         ]
@@ -446,6 +454,19 @@ class ProductSerializer(serializers.ModelSerializer):
 
         return attrs
     
+    def get_average_rating(self, obj):
+        # Read from SQL annotation if present (0 extra queries)
+        if hasattr(obj, "average_rating") and obj.average_rating is not None:
+            return round(float(obj.average_rating), 1)
+        
+        # Fallback for single-object queries
+        avg = obj.reviews.aggregate(Avg("rating"))["rating__avg"]
+        return round(float(avg), 1) if avg is not None else 0.0
+
+    def get_reviews_count(self, obj):
+        if hasattr(obj, "reviews_count"):
+            return obj.reviews_count
+        return obj.reviews.count()
     
 
 
@@ -835,3 +856,74 @@ class AdminOrderSerializer(serializers.ModelSerializer):
             return obj.vendor_count
         # 2. Defensive fallback
         return obj.seller_orders.count()
+
+
+class ReviewSerializer(serializers.ModelSerializer):
+    """
+    Serializer for product reviews.
+    - Exposes username of the reviewer.
+    - Validates that the user is a verified buyer with a DELIVERED order item.
+    - Enforces 1 review per product per user.
+    """
+    user_id = serializers.IntegerField(source="user.id", read_only=True)
+    username = serializers.CharField(source="user.username", read_only=True)
+
+    class Meta:
+        model = Review
+        fields = [
+            "id",
+            "user_id",
+            "username",
+            "product",
+            "rating",
+            "comment",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "user_id", "username", "product", "created_at", "updated_at"]
+        validators = []
+
+    def validate_rating(self, value):
+        if not (1 <= value <= 5):
+            raise serializers.ValidationError("Rating must be an integer between 1 and 5.")
+        return value
+
+    def validate_comment(self, value):
+        return value.strip() if value else ""
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        product = self.context.get("product")
+        instance = self.instance
+
+        if not instance:
+            if not request or not request.user.is_authenticated:
+                raise serializers.ValidationError("Authentication is required to leave a review.")
+
+            user = request.user
+
+            # 1. Prevent duplicate review
+            if Review.objects.filter(user=user, product=product).exists():
+                raise serializers.ValidationError(
+                    {"detail": "You have already submitted a review for this product."}
+                )
+
+            # 2. VERIFIED PURCHASE CHECK:
+            # Did the user buy this product, and has the sub-order reached DELIVERED status?
+            has_delivered_purchase = OrderItem.objects.filter(
+                order__user=user,
+                product=product,
+                seller_order__status=SellerOrder.SellerOrderStatus.DELIVERED,
+            ).exists()
+
+            if not has_delivered_purchase:
+                raise serializers.ValidationError(
+                    {
+                        "detail": (
+                            "Only verified buyers who have received this item "
+                            "(status: DELIVERED) can submit a review."
+                        )
+                    }
+                )
+
+        return attrs

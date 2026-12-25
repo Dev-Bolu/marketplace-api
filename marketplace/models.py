@@ -2,7 +2,7 @@
 from decimal import Decimal
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
-from django.core.validators import MinValueValidator
+from django.core.validators import MinValueValidator, MaxValueValidator
 from django.db import models
 from django.db.models import CheckConstraint, Q, UniqueConstraint
 from django.utils.text import slugify
@@ -467,3 +467,47 @@ class Payment(models.Model):
 
     def __str__(self):
         return f"Payment {self.reference} - Order #{self.order.id} ({self.status})"
+
+
+class Review(models.Model):
+    user = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name="reviews",
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.CASCADE,
+        related_name="reviews",
+    )
+    rating = models.PositiveSmallIntegerField(
+        validators=[MinValueValidator(1), MaxValueValidator(5)],
+        help_text="Rating between 1 and 5 stars.",
+    )
+    comment = models.TextField(
+        blank=True,
+        help_text="Optional buyer feedback.",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            # 1. A user can only review a product once
+            models.UniqueConstraint(
+                fields=["user", "product"],
+                name="unique_user_product_review",
+            ),
+            # 2. Database-level safety: rating must be between 1 and 5
+            models.CheckConstraint(
+                check=models.Q(rating__gte=1) & models.Q(rating__lte=5),
+                name="review_rating_between_1_and_5",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["product", "-created_at"]),
+        ]
+
+    def __str__(self):
+        return f"{self.user.username} - {self.product.name} ({self.rating}★)"

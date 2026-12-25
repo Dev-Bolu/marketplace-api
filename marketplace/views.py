@@ -1,5 +1,5 @@
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Sum, Avg
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
@@ -56,6 +56,10 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from .pagination import OrderPagination, StandardPagination
 import uuid
 from .paystack import PaystackService
+
+from .models import Review
+from .permissions import IsReviewAuthor
+from .serializers import ReviewSerializer
 
 class ThrottledTokenObtainPairView(TokenObtainPairView):
     """
@@ -550,9 +554,14 @@ class ProductListView(APIView):
     def get(self, request):
         # 1. Performance: select_related eliminates N+1 query problem
         # 2. Security: Only show active products from active stores to the public
+        
         products = (
             Product.objects.filter(is_active=True, store__is_active=True)
             .select_related("store", "category")
+            .annotate(
+                average_rating=Avg("reviews__rating"),
+                reviews_count=Count("reviews", distinct=True),
+            )
             .order_by("-created_at")
         )
 
@@ -565,6 +574,7 @@ class ProductListView(APIView):
             paginated_products, many=True, context={"request": request}
         )
         return paginator.get_paginated_response(serializer.data)
+    
 
     def post(self, request):
         # Always pass context so serializer can enforce store ownership
@@ -1255,3 +1265,83 @@ class VerifyPaymentView(APIView):
             {"status": payment.status, "detail": "Payment not yet confirmed."},
             status=status.HTTP_200_OK,
         )
+        
+
+
+class ProductReviewListCreateView(APIView):
+    """
+    GET  /api/products/<product_id>/reviews/ -> Public: list paginated reviews
+    POST /api/products/<product_id>/reviews/ -> Verified Buyer only: submit review
+    """
+    def get_permissions(self):
+        if self.request.method == "GET":
+            return [AllowAny()]
+        return [IsAuthenticated()]
+
+    def get_product(self, product_id):
+        return get_object_or_404(
+            Product.objects.select_related("store"),
+            pk=product_id,
+            is_active=True,
+            store__is_active=True,
+        )
+
+    def get(self, request, product_id):
+        product = self.get_product(product_id)
+        reviews = product.reviews.select_related("user").order_by("-created_at")
+
+        paginator = StandardPagination()
+        page = paginator.paginate_queryset(reviews, request)
+        serializer = ReviewSerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+    def post(self, request, product_id):
+        product = self.get_product(product_id)
+
+        serializer = ReviewSerializer(
+            data=request.data,
+            context={"request": request, "product": product},
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save(user=request.user, product=product)
+
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+
+class ReviewDetailView(APIView):
+    """
+    GET    /api/reviews/<pk>/ -> Public: view single review
+    PATCH  /api/reviews/<pk>/ -> Author only: update rating or comment
+    DELETE /api/reviews/<pk>/ -> Author only: delete review
+    """
+    def get_permissions(self):
+        if self.request.method == "GET":
+            return [AllowAny()]
+        return [IsAuthenticated(), IsReviewAuthor()]
+
+    def get_object(self, request, pk):
+        review = get_object_or_404(Review.objects.select_related("user", "product"), pk=pk)
+        if request.method in ["PATCH", "PUT", "DELETE"]:
+            self.check_object_permissions(request, review)
+        return review
+
+    def get(self, request, pk):
+        review = self.get_object(request, pk)
+        return Response(ReviewSerializer(review).data)
+
+    def patch(self, request, pk):
+        review = self.get_object(request, pk)
+        serializer = ReviewSerializer(
+            review,
+            data=request.data,
+            partial=True,
+            context={"request": request, "product": review.product},
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    def delete(self, request, pk):
+        review = self.get_object(request, pk)
+        review.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)

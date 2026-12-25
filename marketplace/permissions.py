@@ -63,3 +63,13 @@ class IsCategoryOwner(permissions.BasePermission):
 
     def has_object_permission(self, request, view, obj):
         return obj.store.seller.user == request.user
+
+class IsReviewAuthor(permissions.BasePermission):
+    """
+    Object-level permission: Allows modification or deletion only
+    if the requesting user is the author of the review.
+    """
+    message = "You do not have permission to modify or delete this review."
+
+    def has_object_permission(self, request, view, obj):
+        return obj.user == request.user

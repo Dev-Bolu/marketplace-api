@@ -31,7 +31,12 @@ SECRET_KEY = os.environ["SECRET_KEY"]
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = ["localhost",
+    "127.0.0.1",
+    ".ngrok-free.dev",
+    ".ngrok-free.app",
+    "unaired-maker-unclamped.ngrok-free.dev",
+    ]
 
 
 INSTALLED_APPS = [
@@ -49,6 +54,7 @@ INSTALLED_APPS = [
     "phonenumber_field",
     "django_filters",
     "corsheaders",
+    "drf_spectacular",
     # Local apps
     "marketplace",
 ]
@@ -183,6 +189,8 @@ REST_FRAMEWORK = {
         "rest_framework.filters.SearchFilter",
         "rest_framework.filters.OrderingFilter",
     ],
+    
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema", 
 }
 
 SIMPLE_JWT = {
@@ -220,3 +228,22 @@ MEDIA_ROOT = BASE_DIR / "media"
 
 PAYSTACK_SECRET_KEY = os.environ.get("PAYSTACK_SECRET_KEY", "")
 PAYSTACK_PUBLIC_KEY = os.environ.get("PAYSTACK_PUBLIC_KEY", "")
+
+# drf-spectacular OpenAPI 3.0 Configuration
+SPECTACULAR_SETTINGS = {
+    "TITLE": "Multi-Vendor Marketplace API",
+    "DESCRIPTION": (
+        "Production-grade multi-vendor e-commerce API featuring store-scoped catalogs, "
+        "atomic checkouts with pessimistic row-locking, Paystack payment integration, "
+        "and vendor fulfillment tracking."
+    ),
+    "VERSION": "1.0.0",
+    "SERVE_INCLUDE_SCHEMA": False,
+    # Configure Swagger to display JWT Bearer token authorization button
+    "COMPONENT_SPLIT_REQUEST": True,
+    "SWAGGER_UI_SETTINGS": {
+        "deepLinking": True,
+        "persistAuthorization": True,
+        "displayOperationId": True,
+    },
+}

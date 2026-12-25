@@ -9,6 +9,7 @@ from .models import (
     SellerOrder,
     SellerProfile,
     Store,
+    Review,
 )
 
 
@@ -121,3 +122,11 @@ class OrderItemAdmin(admin.ModelAdmin):
     list_display = ("id", "order", "seller_order", "product", "product_name", "quantity", "unit_price", "subtotal")
     search_fields = ("order__id", "product_name", "product__name", "seller_order__seller__business_name")
     readonly_fields = ("subtotal", "created_at", "updated_at")
+    
+
+@admin.register(Review)
+class ReviewAdmin(admin.ModelAdmin):
+    list_display = ("id", "product", "user", "rating", "created_at")
+    list_filter = ("rating", "created_at")
+    search_fields = ("product__name", "user__username", "comment")
+    readonly_fields = ("created_at", "updated_at")
